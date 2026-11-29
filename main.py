@@ -1,0 +1,150 @@
+"""VYRO — serveur de streaming Telegram (MTProto, fichiers jusqu'à 2 Go)
+
+Lit les vidéos stockées dans ton canal privé Telegram et les envoie à l'appli
+avec avance rapide (HTTP Range). Lien : https://TON-SERVEUR/stream/<id_message>?hash=<6 signes>
+
+Variables à définir : API_ID, API_HASH, BOT_TOKEN, BIN_CHANNEL (ex : -1001234567890)
+"""
+import os, re, time, asyncio, logging
+from aiohttp import web
+from pyrogram import Client
+
+logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+log = logging.getLogger("vyro-stream")
+
+CHUNK = 1024 * 1024  # taille d'un morceau Telegram (1 Mo)
+BIN = int(os.environ.get("BIN_CHANNEL", "0") or 0)
+client = None  # créé au démarrage (remplaçable pour les tests)
+_cache = {}  # id message -> (expire, message)
+
+
+def make_client():
+    return Client(
+        "vyro_stream",
+        api_id=int(os.environ["API_ID"]),
+        api_hash=os.environ["API_HASH"],
+        bot_token=os.environ["BOT_TOKEN"],
+        in_memory=True,
+        no_updates=True,
+    )
+
+
+async def get_media(mid: int, h: str):
+    now = time.time()
+    hit = _cache.get(mid)
+    if hit and hit[0] > now:
+        msg = hit[1]
+    else:
+        msg = await client.get_messages(BIN, mid)
+        if not msg or getattr(msg, "empty", False):
+            return None, None
+        _cache[mid] = (now + 600, msg)
+        if len(_cache) > 300:
+            for k in sorted(_cache, key=lambda k: _cache[k][0])[:100]:
+                _cache.pop(k, None)
+    media = msg.video or msg.document or msg.animation or msg.audio
+    if not media or not h or media.file_unique_id[:6] != h:
+        return None, None
+    return msg, media
+
+
+def parse_range(header, size):
+    m = re.match(r"bytes=(\d*)-(\d*)$", (header or "").strip())
+    if not m:
+        return 0, size - 1, False
+    a, b = m.group(1), m.group(2)
+    if a == "" and b == "":
+        return 0, size - 1, False
+    if a == "":  # derniers octets
+        start = max(0, size - int(b)); end = size - 1
+    else:
+        start = int(a); end = int(b) if b else size - 1
+    end = min(end, size - 1)
+    if start > end or start >= size:
+        return None, None, True
+    return start, end, True
+
+
+async def stream(request: web.Request):
+    try:
+        mid = int(request.match_info["mid"])
+    except ValueError:
+        raise web.HTTPNotFound()
+    msg, media = await get_media(mid, request.query.get("hash", ""))
+    if not media:
+        raise web.HTTPNotFound()
+    size = media.file_size or 0
+    mime = getattr(media, "mime_type", None) or "video/mp4"
+    if "matroska" in mime:
+        mime = "video/x-matroska"
+    start, end, ranged = parse_range(request.headers.get("Range"), size)
+    if start is None:
+        return web.Response(status=416, headers={"Content-Range": f"bytes */{size}"})
+    headers = {
+        "Content-Type": mime,
+        "Accept-Ranges": "bytes",
+        "Content-Length": str(end - start + 1),
+        "Cache-Control": "private, max-age=3600",
+        "Access-Control-Allow-Origin": "*",
+        "Access-Control-Expose-Headers": "Content-Length, Content-Range, Accept-Ranges",
+        "Content-Disposition": "inline",
+    }
+    if ranged:
+        headers["Content-Range"] = f"bytes {start}-{end}/{size}"
+    resp = web.StreamResponse(status=206 if ranged else 200, headers=headers)
+    await resp.prepare(request)
+    if request.method == "HEAD":
+        return resp
+    skip = start % CHUNK
+    remaining = end - start + 1
+    try:
+        async for chunk in client.stream_media(msg, offset=start // CHUNK):
+            if skip:
+                chunk = chunk[skip:]; skip = 0
+            if len(chunk) > remaining:
+                chunk = chunk[:remaining]
+            await resp.write(chunk)
+            remaining -= len(chunk)
+            if remaining <= 0:
+                break
+    except (ConnectionResetError, asyncio.CancelledError):
+        pass  # le lecteur a fermé / avancé : normal
+    except Exception as e:
+        log.warning("stream %s: %s", mid, e)
+    return resp
+
+
+async def options(request):
+    return web.Response(status=204, headers={
+        "Access-Control-Allow-Origin": "*", "Access-Control-Allow-Headers": "Range", "Access-Control-Allow-Methods": "GET, HEAD, OPTIONS"})
+
+
+async def health(request):
+    return web.Response(text="VYRO stream OK")
+
+
+def build_app():
+    app = web.Application()
+    app.router.add_get("/", health)
+    app.router.add_route("OPTIONS", "/stream/{mid}", options)
+    app.router.add_get("/stream/{mid}", stream)
+    app.router.add_head("/stream/{mid}", stream)
+
+    async def on_start(_):
+        global client
+        if client is None:
+            client = make_client()
+            await client.start()
+            log.info("Telegram connecté, canal %s", BIN)
+
+    async def on_stop(_):
+        if client is not None:
+            await client.stop()
+
+    app.on_startup.append(on_start)
+    app.on_cleanup.append(on_stop)
+    return app
+
+
+if __name__ == "__main__":
+    web.run_app(build_app(), host="0.0.0.0", port=int(os.environ.get("PORT", "7860")))

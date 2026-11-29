@@ -133,7 +133,6 @@ def build_app():
     app.router.add_get("/", health)
     app.router.add_route("OPTIONS", "/stream/{mid}", options)
     app.router.add_get("/stream/{mid}", stream)
-    app.router.add_head("/stream/{mid}", stream)
 
     async def on_start(_):
         global client

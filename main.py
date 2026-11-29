@@ -13,7 +13,7 @@ logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(mess
 log = logging.getLogger("vyro-stream")
 
 CHUNK = 1024 * 1024  # taille d'un morceau Telegram (1 Mo)
-BIN = int(os.environ.get("BIN_CHANNEL", "0") or 0)
+BIN = int((os.environ.get("BIN_CHANNEL", "0") or "0").strip() or 0)
 client = None  # créé au démarrage (remplaçable pour les tests)
 _cache = {}  # id message -> (expire, message)
 
@@ -21,9 +21,9 @@ _cache = {}  # id message -> (expire, message)
 def make_client():
     return Client(
         "vyro_stream",
-        api_id=int(os.environ["API_ID"]),
-        api_hash=os.environ["API_HASH"],
-        bot_token=os.environ["BOT_TOKEN"],
+        api_id=int(os.environ["API_ID"].strip()),
+        api_hash=os.environ["API_HASH"].strip(),
+        bot_token=os.environ["BOT_TOKEN"].strip(),
         in_memory=True,
         no_updates=True,
     )
@@ -70,6 +70,8 @@ async def stream(request: web.Request):
         mid = int(request.match_info["mid"])
     except ValueError:
         raise web.HTTPNotFound()
+    if client is None:
+        raise web.HTTPServiceUnavailable(text=STATUS["msg"])
     msg, media = await get_media(mid, request.query.get("hash", ""))
     if not media:
         raise web.HTTPNotFound()
@@ -119,8 +121,11 @@ async def options(request):
         "Access-Control-Allow-Origin": "*", "Access-Control-Allow-Headers": "Range", "Access-Control-Allow-Methods": "GET, HEAD, OPTIONS"})
 
 
+STATUS = {"ok": False, "msg": "démarrage…"}
+
+
 async def health(request):
-    return web.Response(text="VYRO stream OK")
+    return web.Response(text=("VYRO stream OK" if STATUS["ok"] else "VYRO stream — PROBLEME : " + STATUS["msg"]))
 
 
 def build_app():
@@ -133,9 +138,20 @@ def build_app():
     async def on_start(_):
         global client
         if client is None:
-            client = make_client()
-            await client.start()
-            log.info("Telegram connecté, canal %s", BIN)
+            miss = [k for k in ("API_ID", "API_HASH", "BOT_TOKEN", "BIN_CHANNEL") if not (os.environ.get(k) or "").strip()]
+            if miss:
+                STATUS["msg"] = "variable(s) manquante(s) : " + ", ".join(miss)
+                log.error(STATUS["msg"])
+                return
+            try:
+                client = make_client()
+                await client.start()
+                STATUS["ok"] = True
+                log.info("Telegram connecté, canal %s", BIN)
+            except Exception as e:  # on garde le serveur en vie pour afficher l'erreur sur la page d'accueil
+                client = None
+                STATUS["msg"] = "%s: %s" % (type(e).__name__, e)
+                log.error("Démarrage Telegram impossible : %s", STATUS["msg"])
 
     async def on_stop(_):
         if client is not None:

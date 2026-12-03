@@ -4,8 +4,13 @@ Lit les vidéos stockées dans ton canal privé Telegram et les envoie à l'appl
 avec avance rapide (HTTP Range). Lien : https://TON-SERVEUR/stream/<id_message>?hash=<6 signes>
 
 Variables à définir : API_ID, API_HASH, BOT_TOKEN, BIN_CHANNEL (ex : -1001234567890)
+
+v2 : lecture en avance (plusieurs morceaux demandés à Telegram en parallèle),
+     mémoire plafonnée (nombre de lectures et de requêtes limité), relance auto
+     d'un morceau raté, mémoire/lectures affichées sur la page d'accueil.
 """
 import os, re, time, asyncio, logging
+from collections import deque
 from aiohttp import web
 from pyrogram import Client
 
@@ -13,9 +18,36 @@ logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(mess
 log = logging.getLogger("vyro-stream")
 
 CHUNK = 1024 * 1024  # taille d'un morceau Telegram (1 Mo)
+WIN = 2              # morceaux (Mo) demandés par requête Telegram
+AHEAD = 4            # requêtes en avance par lecture  -> ~8 Mo max en mémoire par lecture
+MAX_STREAMS = 10     # lectures simultanées (les suivantes patientent, puis « occupé »)
+MAX_FETCH = 16       # requêtes Telegram simultanées au total (protège la mémoire et évite le blocage Telegram)
+WAIT_SLOT = 25       # secondes d'attente d'une place avant de répondre « occupé »
+
 BIN = int((os.environ.get("BIN_CHANNEL", "0") or "0").strip() or 0)
 client = None  # créé au démarrage (remplaçable pour les tests)
 _cache = {}  # id message -> (expire, message)
+_sem = {}
+STATS = {"ok": False, "msg": "démarrage…", "active": 0, "served": 0, "errors": 0, "since": time.time()}
+
+
+def _lim(name, n):
+    """Sémaphore créé à la demande (dans la boucle en cours)."""
+    s = _sem.get(name)
+    if s is None:
+        s = _sem[name] = asyncio.Semaphore(n)
+    return s
+
+
+def rss_mb():
+    try:
+        with open("/proc/self/status") as f:
+            for line in f:
+                if line.startswith("VmRSS:"):
+                    return int(line.split()[1]) // 1024
+    except Exception:
+        pass
+    return -1
 
 
 def make_client():
@@ -65,13 +97,54 @@ def parse_range(header, size):
     return start, end, True
 
 
+async def _fetch(msg, off, n, want):
+    """Télécharge n morceaux à partir du morceau `off` ; vérifie la taille ; 3 essais."""
+    err = None
+    for attempt in range(3):
+        try:
+            async with _lim("fetch", MAX_FETCH):
+                parts = []
+                async for c in client.stream_media(msg, offset=off, limit=n):
+                    parts.append(c)
+            data = b"".join(parts)
+            if len(data) == want:
+                return data
+            err = IOError("bloc incomplet %d/%d" % (len(data), want))
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            err = e
+        await asyncio.sleep(0.4 * (attempt + 1))
+    raise err
+
+
+async def chunks(msg, size, first, last):
+    """Produit, dans l'ordre, les blocs des morceaux first..last (inclus),
+    en gardant AHEAD requêtes Telegram en avance."""
+    pend = deque()
+    nxt = first
+    try:
+        while nxt <= last or pend:
+            while nxt <= last and len(pend) < AHEAD:
+                n = min(WIN, last - nxt + 1)
+                want = min(n * CHUNK, size - nxt * CHUNK)
+                pend.append(asyncio.ensure_future(_fetch(msg, nxt, n, want)))
+                nxt += n
+            yield await pend.popleft()
+    finally:
+        for t in pend:
+            t.cancel()
+        if pend:
+            await asyncio.gather(*pend, return_exceptions=True)
+
+
 async def stream(request: web.Request):
     try:
         mid = int(request.match_info["mid"])
     except ValueError:
         raise web.HTTPNotFound()
     if client is None:
-        raise web.HTTPServiceUnavailable(text=STATUS["msg"])
+        raise web.HTTPServiceUnavailable(text=STATS["msg"])
     msg, media = await get_media(mid, request.query.get("hash", ""))
     if not media:
         raise web.HTTPNotFound()
@@ -93,27 +166,49 @@ async def stream(request: web.Request):
     }
     if ranged:
         headers["Content-Range"] = f"bytes {start}-{end}/{size}"
-    resp = web.StreamResponse(status=206 if ranged else 200, headers=headers)
-    await resp.prepare(request)
     if request.method == "HEAD":
+        resp = web.StreamResponse(status=206 if ranged else 200, headers=headers)
+        await resp.prepare(request)
         return resp
-    skip = start % CHUNK
-    remaining = end - start + 1
+
+    gate = _lim("streams", MAX_STREAMS)
     try:
-        async for chunk in client.stream_media(msg, offset=start // CHUNK):
-            if skip:
-                chunk = chunk[skip:]; skip = 0
-            if len(chunk) > remaining:
-                chunk = chunk[:remaining]
-            await resp.write(chunk)
-            remaining -= len(chunk)
-            if remaining <= 0:
-                break
-    except (ConnectionResetError, asyncio.CancelledError):
-        pass  # le lecteur a fermé / avancé : normal
-    except Exception as e:
-        log.warning("stream %s: %s", mid, e)
-    return resp
+        await asyncio.wait_for(gate.acquire(), WAIT_SLOT)
+    except asyncio.TimeoutError:
+        raise web.HTTPServiceUnavailable(text="serveur occupé, réessaie", headers={"Retry-After": "3"})
+    STATS["active"] += 1
+    gen = None
+    try:
+        resp = web.StreamResponse(status=206 if ranged else 200, headers=headers)
+        await resp.prepare(request)
+        skip = start % CHUNK
+        remaining = end - start + 1
+        gen = chunks(msg, size, start // CHUNK, end // CHUNK)
+        try:
+            async for chunk in gen:
+                if skip:
+                    chunk = chunk[skip:]; skip = 0
+                if len(chunk) > remaining:
+                    chunk = chunk[:remaining]
+                await resp.write(chunk)
+                remaining -= len(chunk)
+                if remaining <= 0:
+                    break
+            STATS["served"] += 1
+        except (ConnectionResetError, asyncio.CancelledError):
+            pass  # le lecteur a fermé / avancé : normal
+        except Exception as e:
+            STATS["errors"] += 1
+            log.warning("stream %s: %s", mid, e)
+        return resp
+    finally:
+        if gen is not None:
+            try:
+                await gen.aclose()
+            except BaseException:
+                pass
+        STATS["active"] -= 1
+        gate.release()
 
 
 async def options(request):
@@ -121,11 +216,12 @@ async def options(request):
         "Access-Control-Allow-Origin": "*", "Access-Control-Allow-Headers": "Range", "Access-Control-Allow-Methods": "GET, HEAD, OPTIONS"})
 
 
-STATUS = {"ok": False, "msg": "démarrage…"}
-
-
 async def health(request):
-    return web.Response(text=("VYRO stream OK" if STATUS["ok"] else "VYRO stream — PROBLEME : " + STATUS["msg"]))
+    if not STATS["ok"]:
+        return web.Response(text="VYRO stream — PROBLEME : " + STATS["msg"])
+    up = int((time.time() - STATS["since"]) / 60)
+    return web.Response(text="VYRO stream OK — mémoire %d Mo — lectures en cours %d — terminées %d — erreurs %d — actif depuis %d min"
+                        % (rss_mb(), STATS["active"], STATS["served"], STATS["errors"], up))
 
 
 def build_app():
@@ -139,18 +235,18 @@ def build_app():
         if client is None:
             miss = [k for k in ("API_ID", "API_HASH", "BOT_TOKEN", "BIN_CHANNEL") if not (os.environ.get(k) or "").strip()]
             if miss:
-                STATUS["msg"] = "variable(s) manquante(s) : " + ", ".join(miss)
-                log.error(STATUS["msg"])
+                STATS["msg"] = "variable(s) manquante(s) : " + ", ".join(miss)
+                log.error(STATS["msg"])
                 return
             try:
                 client = make_client()
                 await client.start()
-                STATUS["ok"] = True
+                STATS["ok"] = True
                 log.info("Telegram connecté, canal %s", BIN)
             except Exception as e:  # on garde le serveur en vie pour afficher l'erreur sur la page d'accueil
                 client = None
-                STATUS["msg"] = "%s: %s" % (type(e).__name__, e)
-                log.error("Démarrage Telegram impossible : %s", STATUS["msg"])
+                STATS["msg"] = "%s: %s" % (type(e).__name__, e)
+                log.error("Démarrage Telegram impossible : %s", STATS["msg"])
 
     async def on_stop(_):
         if client is not None:

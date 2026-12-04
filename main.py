@@ -5,11 +5,12 @@ avec avance rapide (HTTP Range). Lien : https://TON-SERVEUR/stream/<id_message>?
 
 Variables à définir : API_ID, API_HASH, BOT_TOKEN, BIN_CHANNEL (ex : -1001234567890)
 
+v3 : page /stats (mémoire, disque, données envoyées) pour la page admin de VYRO.
 v2 : lecture en avance (plusieurs morceaux demandés à Telegram en parallèle),
      mémoire plafonnée (nombre de lectures et de requêtes limité), relance auto
      d'un morceau raté, mémoire/lectures affichées sur la page d'accueil.
 """
-import os, re, time, asyncio, logging
+import os, re, time, asyncio, logging, shutil, json
 from collections import deque
 from aiohttp import web
 from pyrogram import Client
@@ -28,7 +29,8 @@ BIN = int((os.environ.get("BIN_CHANNEL", "0") or "0").strip() or 0)
 client = None  # créé au démarrage (remplaçable pour les tests)
 _cache = {}  # id message -> (expire, message)
 _sem = {}
-STATS = {"ok": False, "msg": "démarrage…", "active": 0, "served": 0, "errors": 0, "since": time.time()}
+STATS = {"ok": False, "msg": "démarrage…", "active": 0, "served": 0, "errors": 0, "since": time.time(), "bytes": 0}
+DAY = {}  # "AAAA-MM-JJ" -> octets envoyés (depuis le dernier démarrage)
 
 
 def _lim(name, n):
@@ -48,6 +50,32 @@ def rss_mb():
     except Exception:
         pass
     return -1
+
+
+def _read(path):
+    try:
+        with open(path) as f:
+            return f.read().strip()
+    except Exception:
+        return None
+
+
+def mem_info():
+    """Mémoire du conteneur Render (limite 512 Mo en gratuit) : cgroup v2 puis v1, sinon mémoire du programme."""
+    used = limit = None
+    cur = _read("/sys/fs/cgroup/memory.current") or _read("/sys/fs/cgroup/memory/memory.usage_in_bytes")
+    mx = _read("/sys/fs/cgroup/memory.max") or _read("/sys/fs/cgroup/memory/memory.limit_in_bytes")
+    try:
+        used = int(cur) if cur else None
+    except ValueError:
+        pass
+    try:
+        limit = int(mx) if mx and mx != "max" else None
+    except ValueError:
+        pass
+    if limit and limit > 64 * 1024 ** 3:  # « illimité »
+        limit = None
+    return used, limit
 
 
 def make_client():
@@ -191,6 +219,11 @@ async def stream(request: web.Request):
                 if len(chunk) > remaining:
                     chunk = chunk[:remaining]
                 await resp.write(chunk)
+                STATS["bytes"] += len(chunk)
+                dk = time.strftime("%Y-%m-%d")
+                DAY[dk] = DAY.get(dk, 0) + len(chunk)
+                if len(DAY) > 40:
+                    DAY.pop(sorted(DAY)[0], None)
                 remaining -= len(chunk)
                 if remaining <= 0:
                     break
@@ -224,9 +257,30 @@ async def health(request):
                         % (rss_mb(), STATS["active"], STATS["served"], STATS["errors"], up))
 
 
+async def stats(request):
+    used, limit = mem_info()
+    try:
+        du = shutil.disk_usage("/")
+        disk = {"total": du.total, "used": du.used, "free": du.free}
+    except Exception:
+        disk = None
+    body = {
+        "ok": STATS["ok"], "msg": STATS["msg"],
+        "uptime_s": int(time.time() - STATS["since"]),
+        "rss_mb": rss_mb(),
+        "mem_used": used, "mem_limit": limit or 512 * 1024 * 1024,
+        "disk": disk,
+        "active": STATS["active"], "served": STATS["served"], "errors": STATS["errors"],
+        "bytes": STATS["bytes"], "days": DAY, "max_streams": MAX_STREAMS,
+    }
+    return web.Response(text=json.dumps(body), content_type="application/json",
+                        headers={"Access-Control-Allow-Origin": "*", "Cache-Control": "no-store"})
+
+
 def build_app():
     app = web.Application()
     app.router.add_get("/", health)
+    app.router.add_get("/stats", stats)
     app.router.add_route("OPTIONS", "/stream/{mid}", options)
     app.router.add_get("/stream/{mid}", stream)
 

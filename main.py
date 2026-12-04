@@ -5,6 +5,7 @@ avec avance rapide (HTTP Range). Lien : https://TON-SERVEUR/stream/<id_message>?
 
 Variables à définir : API_ID, API_HASH, BOT_TOKEN, BIN_CHANNEL (ex : -1001234567890)
 
+v4 : /stats indique si le chiffrement rapide (tgcrypto) est installé et la vitesse récente.
 v3 : page /stats (mémoire, disque, données envoyées) pour la page admin de VYRO.
 v2 : lecture en avance (plusieurs morceaux demandés à Telegram en parallèle),
      mémoire plafonnée (nombre de lectures et de requêtes limité), relance auto
@@ -14,6 +15,18 @@ import os, re, time, asyncio, logging, shutil, json
 from collections import deque
 from aiohttp import web
 from pyrogram import Client
+
+try:  # sans tgcrypto, Pyrogram déchiffre en Python pur : très lent (≈1 Mo/s) sur le petit serveur gratuit
+    import tgcrypto  # noqa: F401
+    HAS_CRYPTO = True
+except Exception:
+    HAS_CRYPTO = False
+try:
+    import uvloop
+    uvloop.install()
+    HAS_UVLOOP = True
+except Exception:
+    HAS_UVLOOP = False
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 log = logging.getLogger("vyro-stream")
@@ -31,6 +44,21 @@ _cache = {}  # id message -> (expire, message)
 _sem = {}
 STATS = {"ok": False, "msg": "démarrage…", "active": 0, "served": 0, "errors": 0, "since": time.time(), "bytes": 0}
 DAY = {}  # "AAAA-MM-JJ" -> octets envoyés (depuis le dernier démarrage)
+SEC = {}  # seconde -> octets envoyés (pour la vitesse récente)
+
+
+def _tick(n):
+    t = int(time.time())
+    SEC[t] = SEC.get(t, 0) + n
+    if len(SEC) > 90:
+        for k in [k for k in SEC if k < t - 60]:
+            SEC.pop(k, None)
+
+
+def speed_mbps():
+    """Mo/s envoyés pendant les 20 dernières secondes."""
+    t = int(time.time())
+    return round(sum(v for k, v in SEC.items() if k > t - 20) / 20 / 1048576, 2)
 
 
 def _lim(name, n):
@@ -220,6 +248,7 @@ async def stream(request: web.Request):
                     chunk = chunk[:remaining]
                 await resp.write(chunk)
                 STATS["bytes"] += len(chunk)
+                _tick(len(chunk))
                 dk = time.strftime("%Y-%m-%d")
                 DAY[dk] = DAY.get(dk, 0) + len(chunk)
                 if len(DAY) > 40:
@@ -253,8 +282,9 @@ async def health(request):
     if not STATS["ok"]:
         return web.Response(text="VYRO stream — PROBLEME : " + STATS["msg"])
     up = int((time.time() - STATS["since"]) / 60)
-    return web.Response(text="VYRO stream OK — mémoire %d Mo — lectures en cours %d — terminées %d — erreurs %d — actif depuis %d min"
-                        % (rss_mb(), STATS["active"], STATS["served"], STATS["errors"], up))
+    return web.Response(text="VYRO stream OK — mémoire %d Mo — lectures en cours %d — terminées %d — erreurs %d — actif depuis %d min — chiffrement rapide : %s"
+                        % (rss_mb(), STATS["active"], STATS["served"], STATS["errors"], up,
+                           "oui" if HAS_CRYPTO else "NON (ajoute tgcrypto dans requirements.txt)"))
 
 
 async def stats(request):
@@ -272,6 +302,7 @@ async def stats(request):
         "disk": disk,
         "active": STATS["active"], "served": STATS["served"], "errors": STATS["errors"],
         "bytes": STATS["bytes"], "days": DAY, "max_streams": MAX_STREAMS,
+        "tgcrypto": HAS_CRYPTO, "uvloop": HAS_UVLOOP, "speed_mbps": speed_mbps(),
     }
     return web.Response(text=json.dumps(body), content_type="application/json",
                         headers={"Access-Control-Allow-Origin": "*", "Cache-Control": "no-store"})

@@ -5,6 +5,8 @@ avec avance rapide (HTTP Range). Lien : https://TON-SERVEUR/stream/<id_message>?
 
 Variables à définir : API_ID, API_HASH, BOT_TOKEN, BIN_CHANNEL (ex : -1001234567890)
 
+v5 : LENTEUR CORRIGÉE — Pyrogram ne faisait qu'UN téléchargement Telegram à la fois pour tout le serveur
+     (max_concurrent_transmissions = 1 par défaut) : la lecture en avance ne servait à rien. Maintenant 16 en parallèle.
 v4 : /stats indique si le chiffrement rapide (tgcrypto) est installé et la vitesse récente.
 v3 : page /stats (mémoire, disque, données envoyées) pour la page admin de VYRO.
 v2 : lecture en avance (plusieurs morceaux demandés à Telegram en parallèle),
@@ -32,10 +34,11 @@ logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(mess
 log = logging.getLogger("vyro-stream")
 
 CHUNK = 1024 * 1024  # taille d'un morceau Telegram (1 Mo)
-WIN = 2              # morceaux (Mo) demandés par requête Telegram
-AHEAD = 4            # requêtes en avance par lecture  -> ~8 Mo max en mémoire par lecture
+WIN = 1              # morceaux (Mo) demandés par requête Telegram
+AHEAD = 6            # requêtes en avance par lecture  -> ~6 Mo max en mémoire par lecture
 MAX_STREAMS = 10     # lectures simultanées (les suivantes patientent, puis « occupé »)
-MAX_FETCH = 16       # requêtes Telegram simultanées au total (protège la mémoire et évite le blocage Telegram)
+MAX_FETCH = 24       # requêtes Telegram simultanées au total (protège la mémoire et évite le blocage Telegram)
+MAX_TX = 16          # transmissions simultanées autorisées dans Pyrogram (1 par défaut = très lent)
 WAIT_SLOT = 25       # secondes d'attente d'une place avant de répondre « occupé »
 
 BIN = int((os.environ.get("BIN_CHANNEL", "0") or "0").strip() or 0)
@@ -106,15 +109,25 @@ def mem_info():
     return used, limit
 
 
+TX_OK = False
+
+
 def make_client():
-    return Client(
-        "vyro_stream",
+    global TX_OK
+    kw = dict(
         api_id=int(os.environ["API_ID"].strip()),
         api_hash=os.environ["API_HASH"].strip(),
         bot_token=os.environ["BOT_TOKEN"].strip(),
         in_memory=True,
         no_updates=True,
     )
+    try:  # plusieurs téléchargements Telegram en même temps (sinon un seul à la fois pour tout le serveur)
+        c = Client("vyro_stream", max_concurrent_transmissions=MAX_TX, **kw)
+        TX_OK = True
+        return c
+    except TypeError:  # vieille version de Pyrogram sans ce réglage
+        log.warning("Cette version de Pyrogram ne connaît pas max_concurrent_transmissions")
+        return Client("vyro_stream", **kw)
 
 
 async def get_media(mid: int, h: str):
@@ -302,7 +315,7 @@ async def stats(request):
         "disk": disk,
         "active": STATS["active"], "served": STATS["served"], "errors": STATS["errors"],
         "bytes": STATS["bytes"], "days": DAY, "max_streams": MAX_STREAMS,
-        "tgcrypto": HAS_CRYPTO, "uvloop": HAS_UVLOOP, "speed_mbps": speed_mbps(),
+        "tgcrypto": HAS_CRYPTO, "uvloop": HAS_UVLOOP, "speed_mbps": speed_mbps(), "max_tx": MAX_TX if TX_OK else 1,
     }
     return web.Response(text=json.dumps(body), content_type="application/json",
                         headers={"Access-Control-Allow-Origin": "*", "Cache-Control": "no-store"})

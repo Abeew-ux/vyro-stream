@@ -5,6 +5,7 @@ avec avance rapide (HTTP Range). Lien : https://TON-SERVEUR/stream/<id_message>?
 
 Variables à définir : API_ID, API_HASH, BOT_TOKEN, BIN_CHANNEL (ex : -1001234567890)
 
+v6 : lecture plus rapide — 12 morceaux demandés en avance (au lieu de 6), 36 requêtes Telegram simultanées (au lieu de 24).
 v5 : LENTEUR CORRIGÉE — Pyrogram ne faisait qu'UN téléchargement Telegram à la fois pour tout le serveur
      (max_concurrent_transmissions = 1 par défaut) : la lecture en avance ne servait à rien. Maintenant 16 en parallèle.
 v4 : /stats indique si le chiffrement rapide (tgcrypto) est installé et la vitesse récente.
@@ -35,9 +36,9 @@ log = logging.getLogger("vyro-stream")
 
 CHUNK = 1024 * 1024  # taille d'un morceau Telegram (1 Mo)
 WIN = 1              # morceaux (Mo) demandés par requête Telegram
-AHEAD = 6            # requêtes en avance par lecture  -> ~6 Mo max en mémoire par lecture
+AHEAD = 12           # requêtes en avance par lecture  -> ~12 Mo max en mémoire par lecture
 MAX_STREAMS = 10     # lectures simultanées (les suivantes patientent, puis « occupé »)
-MAX_FETCH = 24       # requêtes Telegram simultanées au total (protège la mémoire et évite le blocage Telegram)
+MAX_FETCH = 36       # requêtes Telegram simultanées au total (protège la mémoire et évite le blocage Telegram)
 MAX_TX = 16          # transmissions simultanées autorisées dans Pyrogram (1 par défaut = très lent)
 WAIT_SLOT = 25       # secondes d'attente d'une place avant de répondre « occupé »
 
